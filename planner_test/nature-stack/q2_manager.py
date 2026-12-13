@@ -30,7 +30,7 @@ class PathModeManager(Node):
         for name, default in [
             ('max_speed', 1.0), ('local_max_speed', 0.5),
             ('acceleration', 0.6), ('deceleration', 1.2),
-            ('brake_reaction_sec', 0.35), ('one_lap', True),
+            ('brake_reaction_sec', 0.35), ('one_lap', False),
             ('lap_finish_tolerance', 0.45), ('robot_width', 0.22), ('safety_margin', 0.01),
             ('lookahead_distance', 3.0), ('local_check_distance', 1.3),
             ('rejoin_distance', 0.25), ('clear_cycles', 12),
@@ -345,7 +345,7 @@ class PathModeManager(Node):
 
     def lap_progress(self, points, pose):
         """Track arclength around a closed global loop with forward wraparound."""
-        if len(points) < 4 or not self.one_lap or self.finished:
+        if len(points) < 4 or self.finished:
             return
         if self.lap_s is None or len(self.lap_s) != len(points)+1:
             d=[0.0]
@@ -383,7 +383,7 @@ class PathModeManager(Node):
         if time.monotonic()-self.prev_lap_log>5.0:
             self.prev_lap_log=time.monotonic()
             self.get_logger().info(f'LAP {min(100.,100*self.lap_unwrapped/perimeter):.1f}% / {self.lap_unwrapped:.1f}m')
-        if (self.lap_unwrapped >= perimeter-self.finish_tol and
+        if (self.one_lap and self.lap_unwrapped >= perimeter-self.finish_tol and
                 math.hypot(x-self.lap_start_xy[0],y-self.lap_start_xy[1]) < self.finish_tol):
             self.finished=True
             self.get_logger().info(f'ONE LAP COMPLETE: {self.lap_unwrapped:.2f}m, STOP')
