@@ -261,10 +261,10 @@ class FrenetLatticePlanner(Node):
     def __init__(self):
         super().__init__('frenet_lattice_planner')
         defaults = [
-            ('robot_length', 0.322), ('robot_width', 0.220),
+            ('robot_length', 0.322), ('robot_width', 0.220), ('front_overhang', 0.07),
             ('safety_margin', 0.01), ('obstacle_padding', 0.04),
             ('max_curvature', 2.5), ('path_spacing', 0.04),
-            ('normal_horizon', 2.5), ('max_horizon', 8.0),
+            ('normal_horizon', 2.5), ('max_horizon', 6.0),
             ('max_lateral_offset', 0.65), ('lateral_step', 0.10),
             ('trigger_lateral', 0.50), ('obstacle_clearance_s', 0.48),
             ('replan_rate', 5.0), ('stale_timeout', 0.6),
@@ -274,6 +274,11 @@ class FrenetLatticePlanner(Node):
         self.length = float(self.get_parameter('robot_length').value)
         self.width = float(self.get_parameter('robot_width').value)
         self.hl, self.hw = self.length/2.0, self.width/2.0
+        overhang = float(self.get_parameter('front_overhang').value)
+        if not math.isfinite(overhang) or overhang < 0.0:
+            raise ValueError('front_overhang must be finite and non-negative')
+        self.front = self.hl + overhang
+        self.footprint_shift = overhang / 2.0
         self.margin = float(self.get_parameter('safety_margin').value)
         self.obs_pad = float(self.get_parameter('obstacle_padding').value)
         self.max_k = float(self.get_parameter('max_curvature').value)
@@ -416,7 +421,7 @@ class FrenetLatticePlanner(Node):
         """Return the first obstacle along the reference footprint corridor."""
         step = min(0.04, self.ds)
         count = max(1, math.ceil(self.max_horizon / step))
-        radius = math.hypot(self.hl + self.obs_pad, self.hw + self.obs_pad)
+        radius = math.hypot(self.front + self.obs_pad, self.hw + self.obs_pad)
         scan_stations = {}
         first_map = None
         for j in range(count + 1):
@@ -432,8 +437,7 @@ class FrenetLatticePlanner(Node):
                     # Use the obstacle's station rather than the leading bumper's
                     # first contact. make_candidate applies its own clearance.
                     scan_stations[point] = (distance_sq, ahead)
-            if first_map is None and ahead >= 0.20 and not grid.footprint_clear(
-                    x, y, yaw, self.hl, self.hw, self.margin):
+            if first_map is None and ahead >= 0.20 and not self.map_footprint_clear(grid, x, y, yaw):
                 first_map = ahead
 
         first_scan = min((station for _, station in scan_stations.values()), default=None)
@@ -566,7 +570,7 @@ class FrenetLatticePlanner(Node):
 
     def check_geometry(self, points, grid, obstacles, start_yaw=None, offset=None):
         max_k = 0.0
-        body_radius = math.hypot(self.hl, self.hw) + self.obs_pad + 0.10
+        body_radius = self.candidate_search_radius()
         body_radius_sq = body_radius * body_radius
 
         along = 0.0
@@ -595,8 +599,7 @@ class FrenetLatticePlanner(Node):
                         self.first_scan_hit = (along, x, y, ox, oy, offset)
                     return None, 'DYNAMIC_SCAN'
 
-            if not grid.footprint_clear(
-                    x, y, yaw, self.hl, self.hw, self.margin):
+            if not self.map_footprint_clear(grid, x, y, yaw):
                 return None, 'MAP_FOOTPRINT'
 
             if 0 < i < len(points) - 1:
@@ -694,11 +697,26 @@ class FrenetLatticePlanner(Node):
         angle_deg = math.degrees(wrap_angle(math.atan2(dy, dx) - yaw))
         return None, f'JOIN_NO_TARGET next_distance={math.hypot(dx, dy):.3f} next_angle_deg={angle_deg:.1f}'
 
+    def candidate_search_radius(self):
+        if not self.footprint_shift:
+            return math.hypot(self.hl, self.hw) + self.obs_pad + 0.10
+        return math.hypot(self.front + self.obs_pad, self.hw + self.obs_pad) + 0.10
+
+    def map_footprint_clear(self, grid, x, y, yaw):
+        # Shift the rectangle's center while keeping the path pose at base_link.
+        if not self.footprint_shift:
+            return grid.footprint_clear(x, y, yaw, self.hl, self.hw, self.margin)
+        shift = self.footprint_shift
+        return grid.footprint_clear(
+            x + shift * math.cos(yaw), y + shift * math.sin(yaw),
+            yaw, self.hl + shift, self.hw, self.margin,
+        )
+
     def point_clears_rect(self,px,py,x,y,yaw,padding):
         dx,dy=px-x,py-y
         cy,sy=math.cos(yaw),math.sin(yaw)
         lx,ly=cy*dx+sy*dy,-sy*dx+cy*dy
-        return not (abs(lx)<=self.hl+padding and
+        return not (-self.hl - padding <= lx <= self.front + padding and
                     abs(ly)<=self.hw+padding)
 
     def create_path_msg(self, points):
@@ -751,7 +769,7 @@ class FrenetLatticePlanner(Node):
                 self.pub.publish(self.create_path_msg([(pose[0], pose[1])]))
                 return
             obstacle_index=ObstacleIndex(
-                obstacles, math.hypot(self.hl,self.hw)+self.obs_pad+0.10)
+                obstacles, self.candidate_search_radius())
             event_s = self.obstacle_station(self.ref, s0, obstacle_index, grid)
             self.reject_counts = {}
             self.tested_candidates = 0
