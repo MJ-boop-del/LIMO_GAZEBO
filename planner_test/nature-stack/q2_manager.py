@@ -32,6 +32,7 @@ class PathModeManager(Node):
             ('acceleration', 0.6), ('deceleration', 1.2),
             ('brake_reaction_sec', 0.35), ('one_lap', False),
             ('lap_finish_tolerance', 0.45), ('robot_width', 0.22), ('safety_margin', 0.01),
+            ('robot_length', 0.322), ('front_overhang', 0.07),
             ('lookahead_distance', 3.0), ('local_check_distance', 1.3),
             ('rejoin_distance', 0.25), ('clear_cycles', 12),
             ('obstacle_pass_margin', 0.40), ('rejoin_check_distance', 1.0),
@@ -54,6 +55,14 @@ class PathModeManager(Node):
         self.prev_lap_log = 0.0
         self.radius = (float(self.get_parameter('robot_width').value) / 2.0
                        + float(self.get_parameter('safety_margin').value))
+        self.front_overhang = float(self.get_parameter('front_overhang').value)
+        length = float(self.get_parameter('robot_length').value)
+        if not math.isfinite(self.front_overhang) or self.front_overhang < 0.0:
+            raise ValueError('front_overhang must be finite and non-negative')
+        if not math.isfinite(length) or length <= 0.0:
+            raise ValueError('robot_length must be finite and positive')
+        self.rear_extent = length / 2.0 + float(self.get_parameter('safety_margin').value)
+        self.front_extent = self.rear_extent + self.front_overhang
         self.lookahead = float(self.get_parameter('lookahead_distance').value)
         self.local_horizon = float(self.get_parameter('local_check_distance').value)
         self.rejoin = float(self.get_parameter('rejoin_distance').value)
@@ -137,6 +146,56 @@ class PathModeManager(Node):
                 xx=ox+c*(u+0.5)*res-s*(v+0.5)*res
                 yy=oy+s*(u+0.5)*res+c*(v+0.5)*res
                 if math.hypot(xx-x,yy-y)<=self.radius and self.value(xx,yy)!=0:
+                    return False
+        return True
+
+    def pose_static_clear(self, x, y, yaw):
+        if not self.front_overhang:
+            return self.static_clear(x, y)
+        info = self.grid.info
+        res = info.resolution
+        if res <= 0.0:
+            return False
+        map_yaw = yaw_of(info.origin.orientation)
+        c, s = math.cos(map_yaw), math.sin(map_yaw)
+        dx, dy = x - info.origin.position.x, y - info.origin.position.y
+        gx, gy = (c*dx + s*dy)/res, (-s*dx + c*dy)/res
+        c, s = math.cos(yaw - map_yaw), math.sin(yaw - map_yaw)
+        # Include cells whose area could overlap the rotated rectangle.
+        cell_pad = math.sqrt(0.5) * res
+        front, rear = self.front_extent + cell_pad, self.rear_extent + cell_pad
+        half_width = self.radius + cell_pad
+        reach = math.hypot(front, half_width) / res
+        for iy in range(math.floor(gy - reach), math.ceil(gy + reach) + 1):
+            for ix in range(math.floor(gx - reach), math.ceil(gx + reach) + 1):
+                lx, ly = (ix + 0.5 - gx)*res, (iy + 0.5 - gy)*res
+                forward, lateral = c*lx + s*ly, -s*lx + c*ly
+                if -rear <= forward <= front and abs(lateral) <= half_width:
+                    if not (0 <= ix < info.width and 0 <= iy < info.height):
+                        return False
+                    if self.grid.data[iy*info.width + ix] != 0:
+                        return False
+        return True
+
+    @staticmethod
+    def segment_yaw(a, b, fallback):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        return math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-6 else fallback
+
+    def global_static_clear(self, points, pose):
+        if not self.pose_static_clear(*pose):
+            return False
+        segments = self.ahead(points, pose, min(self.lookahead, self.local_horizon), closed=True)
+        if not segments:
+            return False
+        for a, b in segments:
+            yaw = self.segment_yaw(a, b, pose[2])
+            steps = max(1, math.ceil(math.dist(a, b) / 0.035))
+            for index in range(steps + 1):
+                ratio = index / steps
+                x = a[0] + ratio * (b[0] - a[0])
+                y = a[1] + ratio * (b[1] - a[1])
+                if not self.pose_static_clear(x, y, yaw):
                     return False
         return True
 
@@ -232,11 +291,20 @@ class PathModeManager(Node):
             if travelled>=horizon:break
         return result
 
-    def blocked(self,segments,obstacles):
-        for ax_b,bx_b in segments:
-            ax,ay=ax_b;bx,by=bx_b
-            for ox,oy in obstacles:
-                if segment_distance(ox,oy,ax,ay,bx,by)<self.radius:
+    def blocked(self, segments, obstacles, fallback_yaw=0.0):
+        for a, b in segments:
+            if not self.front_overhang:
+                if any(segment_distance(ox, oy, *a, *b) < self.radius
+                       for ox, oy in obstacles):
+                    return True
+                continue
+            heading = self.segment_yaw(a, b, fallback_yaw)
+            c, s = math.cos(heading), math.sin(heading)
+            front = math.dist(a, b) + self.front_extent
+            for ox, oy in obstacles:
+                dx, dy = ox - a[0], oy - a[1]
+                forward, lateral = c*dx + s*dy, -s*dx + c*dy
+                if -self.rear_extent <= forward <= front and abs(lateral) <= self.radius:
                     return True
         return False
 
@@ -276,7 +344,11 @@ class PathModeManager(Node):
             if not (0.05 <= forward <= self.lookahead + 0.50):
                 continue
             segs = self.ahead(gp, pose, min(self.lookahead, forward+0.25), closed=True)
-            if not any(segment_distance(ox,oy,*a,*b) <= self.radius for a,b in segs):
+            if self.front_overhang:
+                hit = self.blocked(segs, [(ox, oy)], pose[2])
+            else:
+                hit = any(segment_distance(ox, oy, *a, *b) <= self.radius for a, b in segs)
+            if not hit:
                 continue
             candidates.append((forward, ox, oy))
         if not candidates:
@@ -305,15 +377,19 @@ class PathModeManager(Node):
         connector = [((rx,ry),(gx,gy))]
         # Ensure return point, connection and near-future route are collision free.
         segs = connector + self.ahead(gp, (gx,gy,pose[2]), self.rejoin_check, closed=True)
+        if self.front_overhang and (not self.pose_static_clear(*pose) or
+                                    self.blocked(segs, obstacles, pose[2])):
+            return False
         for a,b in segs:
+            yaw = self.segment_yaw(a, b, pose[2])
             n=max(1, int(math.ceil(math.dist(a,b)/0.035)))
             for j in range(n+1):
                 t=j/n
                 x=a[0]+t*(b[0]-a[0])
                 y=a[1]+t*(b[1]-a[1])
-                if not self.static_clear(x,y):
+                if not self.pose_static_clear(x, y, yaw):
                     return False
-                if any(math.hypot(x-ox,y-oy)<self.radius for ox,oy in obstacles):
+                if not self.front_overhang and any(math.hypot(x-ox,y-oy)<self.radius for ox,oy in obstacles):
                     return False
         return True
 
@@ -326,16 +402,23 @@ class PathModeManager(Node):
         if math.hypot(rx-first[0],ry-first[1])>0.8:
             self.local_reject = f'LOCAL_START_FAR distance={math.hypot(rx-first[0],ry-first[1]):.3f}'
             return False
+        if self.front_overhang and not self.pose_static_clear(*pose):
+            self.local_reject = 'STATIC_CLEAR_FAIL current footprint'
+            return False
+        if self.front_overhang and self.blocked(segments, obstacles, pose[2]):
+            self.local_reject = 'DYNAMIC_FOOTPRINT'
+            return False
         for a,b in segments:
+            yaw = self.segment_yaw(a, b, pose[2])
             length=math.dist(a,b)
             n=max(1,math.ceil(length/0.035))
             for j in range(n+1):
                 t=j/n
                 x=a[0]+t*(b[0]-a[0]);y=a[1]+t*(b[1]-a[1])
-                if not self.static_clear(x,y):
+                if not self.pose_static_clear(x, y, yaw):
                     self.local_reject = f'STATIC_CLEAR_FAIL x={x:.3f} y={y:.3f} map={self.value(x,y)}'
                     return False
-                for ox,oy in obstacles:
+                for ox,oy in (() if self.front_overhang else obstacles):
                     d=math.hypot(x-ox,y-oy)
                     if d<self.radius:
                         self.local_reject = f'DYNAMIC_CLOSE x={x:.3f} y={y:.3f} obstacle_x={ox:.3f} obstacle_y={oy:.3f} d={d:.3f}'
@@ -463,12 +546,14 @@ class PathModeManager(Node):
         # This is still a simplification; validate actual Gazebo deceleration.
         dynamic_emergency=max(self.emergency,
             self.last_speed*self.brake_reaction +
-            self.last_speed*self.last_speed/(2*self.decel) + 0.18)
+            self.last_speed*self.last_speed/(2*self.decel) + 0.18) + self.front_overhang
         if front and min(front)<dynamic_emergency:
             self.safety_latched = True
             self.stop(f'FRONT_EMERGENCY distance={min(front):.2f} required={dynamic_emergency:.2f}');return
         globalsegs=self.ahead(gp,pose,self.lookahead,closed=True)
-        blocked=self.blocked(globalsegs,obstacles)
+        blocked=self.blocked(globalsegs, obstacles, pose[2])
+        if self.front_overhang:
+            blocked |= self.blocked([(pose[:2], pose[:2])], obstacles, pose[2])
         localfresh=now-self.times.get('local_path',0)<0.6
         localcmdfresh=now-self.times.get('local_cmd',0)<0.6
         globalfresh=now-self.times.get('global_cmd',0)<0.6
@@ -558,6 +643,9 @@ class PathModeManager(Node):
             else:
                 self.stop('BLOCKED_NO_SAFE_LOCAL / '+self.local_reject+f' / obstacle_points={len(obstacles)}')
         elif globalfresh:
+            if self.front_overhang and not self.global_static_clear(gp, pose):
+                self.stop('GLOBAL_MAP_FOOTPRINT')
+                return
             self.switch('GLOBAL');self.issue(self.global_cmd)
         else:self.stop('GLOBAL_CMD_STALE')
 
