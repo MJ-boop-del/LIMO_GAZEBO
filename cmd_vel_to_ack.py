@@ -9,7 +9,7 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 
 WHEELBASE_M = 0.20
-MAX_STEERING_RAD = 0.40
+MAX_STEERING_RAD = 0.42
 
 
 class CmdVelToAck(Node):
