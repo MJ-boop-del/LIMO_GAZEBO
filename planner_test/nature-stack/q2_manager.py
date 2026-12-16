@@ -28,7 +28,7 @@ class PathModeManager(Node):
     def __init__(self):
         super().__init__('path_mode_manager')
         for name, default in [
-            ('max_speed', 1.0), ('local_max_speed', 0.5),
+            ('max_speed', 0.8), ('local_max_speed', 0.5),
             ('acceleration', 0.6), ('deceleration', 1.2),
             ('brake_reaction_sec', 0.35), ('one_lap', False),
             ('lap_finish_tolerance', 0.45), ('robot_width', 0.22), ('safety_margin', 0.01),
