@@ -78,10 +78,12 @@ start_node "$race_dir" local_path_follower.py --ros-args \
     -r /nature/local_path:=/limo/validated_local_path
 
 start_node "$planner_dir" frenet_local_planner.py --ros-args \
-    -p use_sim_time:=false -p max_horizon:=8.0
+    -p use_sim_time:=false -p max_horizon:=8.0 -p max_curvature:="${Q2_MAX_CURVATURE:-1.30}"
 
 start_node "$project_dir/final_q2" command_output.py --ros-args \
-    -p driver_node:="${Q2_DRIVER_NODE:-/limo/limo_base}"
+    -p driver_node:="${Q2_DRIVER_NODE:-/limo/limo_base}" \
+    -p max_steering_angle:="${Q2_MAX_STEERING_ANGLE:-0.48}" \
+    -p twist_yaw_gain:="${Q2_TWIST_YAW_GAIN:-1.0}"
 
 printf 'Preparation nodes started. Check topic connections before running the manager.\n'
 node_status=0
